@@ -1,0 +1,28 @@
+# Wayne Lock systemd unit
+# This service manages the background process that enforces blocks.
+
+[Unit]
+# Description shown by systemctl status
+Description=Wayne Lock - Website and app blocker
+# Order startup after the network target.
+After=network.target
+
+[Service]
+# With Type=simple the ExecStart process is the main service process.
+Type=simple
+# Start the Wayne Lock daemon.
+# Use the executable directly. The sudo wrapper is unnecessary
+# because systemd already runs this service as root.
+ExecStart=/usr/local/bin/wayne-lock-bin daemon
+# Restart the service automatically after it exits.
+Restart=always
+# Wait five seconds before restarting.
+RestartSec=5
+# Send standard output to the systemd journal.
+StandardOutput=journal
+# Send standard error to the systemd journal.
+StandardError=journal
+
+[Install]
+# Start automatically at boot in multi-user mode.
+WantedBy=multi-user.target

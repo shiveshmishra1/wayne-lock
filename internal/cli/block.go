@@ -1,0 +1,380 @@
+// These commands manage Wayne Lock blocks. A block groups sites and apps under
+// one name. For example, social-media might contain the domains facebook.com and
+// instagram.com and the processes discord and telegram.
+//
+// Each command opens the database with openDB, calls the corresponding db method
+// and displays the result or error. All commands live under "wayne-lock block".
+//
+//	wayne-lock block create <name>
+//	wayne-lock block add-site <block> <domain>...
+//	wayne-lock block remove-site <block> <domain>...
+//	wayne-lock block add-app <block> <process>...
+//	wayne-lock block remove-app <block> <process>...
+//	wayne-lock block list
+//	wayne-lock block info <name>
+//	wayne-lock block remove <name>
+package cli
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"wayne-lock/internal/db"
+	"wayne-lock/internal/lock"
+)
+
+// Database helper
+
+// dbPath is the database the commands open. The db package owns
+// DefaultDBPath. Tests point dbPath at a temporary file.
+var dbPath = db.DefaultDBPath
+
+// openDB opens the SQLite connection. SQLite can create a database file, but its
+// parent directory must already exist, so create it with os.MkdirAll first.
+func openDB() (*db.DB, error) {
+	// filepath.Dir extracts the parent directory. For example,
+	// /var/lib/wayne-lock/wayne-lock.db becomes /var/lib/wayne-lock.
+	dir := filepath.Dir(dbPath)
+
+	// MkdirAll creates missing parents and leaves existing directories alone.
+	// Mode 0755 gives the owner read, write and execute access and everyone else
+	// read and execute access.
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, fmt.Errorf("could not create database directory '%s': %w", dir, err)
+	}
+
+	return db.OpenDB(dbPath)
+}
+
+// editBlock opens the database, runs one edit of a block's sites or apps and,
+// if the block was active, refreshes enforcement so the change takes effect.
+// The db edit methods check the lock and, for a removal that empties an active
+// block, deactivate it in their own transaction.
+func editBlock(edit func(*db.DB) (active bool, err error)) error {
+	database, err := openDB()
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+
+	active, err := edit(database)
+	if err != nil {
+		return err
+	}
+	if active {
+		return refreshEnforcement(database)
+	}
+	return nil
+}
+
+// addRules saves values with add, then reports how many it saved and lists
+// those the block already had. kind names the values in the report.
+func addRules(block, kind string, add func(*db.DB) (int, []string, bool, error)) error {
+	var added int
+	var existing []string
+	if err := editBlock(func(d *db.DB) (active bool, err error) {
+		added, existing, active, err = add(d)
+		return active, err
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("%s added to block '%s': %d.\n", kind, block, added)
+	if len(existing) > 0 {
+		fmt.Printf("Already in the block: %s.\n", strings.Join(existing, ", "))
+	}
+	return nil
+}
+
+// Parent command — block
+
+// blockCmd groups the block subcommands. Running "wayne-lock block" by itself
+// displays Cobra's help automatically.
+var blockCmd = &cobra.Command{
+	Use:   "block",
+	Short: "Manage website and app blocks",
+}
+
+// Subcommand — block create
+
+// blockCreateCmd creates a block with a unique name. The database rejects
+// duplicates.
+//
+//	wayne-lock block create social-media
+var blockCreateCmd = &cobra.Command{
+	Use:   "create <name>",
+	Short: "Create a new block",
+	// ExactArgs(1) tells Cobra to report an error if the user supplies zero or
+	// more than one argument.
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		// The first argument holds the block name.
+		name := args[0]
+
+		// Open the database.
+		database, err := openDB()
+		if err != nil {
+			return err
+		}
+		// Defer closing the database until the function returns, including error
+		// returns.
+		defer database.Close()
+
+		// Ask the db package to create the block.
+		if err := database.CreateBlock(name); err != nil {
+			return err
+		}
+
+		fmt.Printf("Created block '%s'.\n", name)
+		return nil
+	},
+}
+
+// Subcommand — block add-site
+
+// blockAddSiteCmd adds one or more domains to an existing block. The first
+// argument names the block and the remaining arguments list the domains.
+//
+//	wayne-lock block add-site social-media facebook.com instagram.com
+var blockAddSiteCmd = &cobra.Command{
+	Use:   "add-site <block> <domain>...",
+	Short: "Add sites to a block",
+	// MinimumNArgs(2) requires a block name and at least one domain.
+	Args: cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		// The first argument names the block, and the slice args[1:] holds the
+		// domains.
+		name := args[0]
+		return addRules(name, "Sites", func(d *db.DB) (int, []string, bool, error) { return d.AddSites(name, args[1:]) })
+	},
+}
+
+// Subcommand — block remove-site
+
+// blockRemoveSiteCmd removes one or more domains from an existing block.
+//
+//	wayne-lock block remove-site social-media facebook.com instagram.com
+var blockRemoveSiteCmd = &cobra.Command{
+	Use:   "remove-site <block> <domain>...",
+	Short: "Remove sites from a block",
+	Args:  cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveSites(name, args[1:]) }); err != nil {
+			return err
+		}
+
+		fmt.Printf("Removed sites from block '%s'.\n", name)
+		return nil
+	},
+}
+
+// Subcommand — block add-app
+
+// blockAddAppCmd adds one or more process names to an existing block. The block
+// name comes first, followed by the process names.
+//
+//	wayne-lock block add-app social-media discord telegram
+var blockAddAppCmd = &cobra.Command{
+	Use:   "add-app <block> <process>...",
+	Short: "Add apps to a block",
+	// Like add-site, this requires a block name and at least one process.
+	Args: cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		// Process names to block, for example "discord" and "telegram".
+		return addRules(name, "Apps", func(d *db.DB) (int, []string, bool, error) { return d.AddApps(name, args[1:]) })
+	},
+}
+
+// Subcommand — block remove-app
+
+// blockRemoveAppCmd removes one or more process names from an existing block.
+//
+//	wayne-lock block remove-app social-media discord telegram
+var blockRemoveAppCmd = &cobra.Command{
+	Use:   "remove-app <block> <process>...",
+	Short: "Remove apps from a block",
+	Args:  cobra.MinimumNArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+		if err := editBlock(func(d *db.DB) (bool, error) { return d.RemoveApps(name, args[1:]) }); err != nil {
+			return err
+		}
+
+		fmt.Printf("Removed apps from block '%s'.\n", name)
+		return nil
+	},
+}
+
+// Subcommand — block list
+
+// blockListCmd shows all blocks in a table with their names, site and app counts
+// and creation dates.
+//
+//	wayne-lock block list
+var blockListCmd = &cobra.Command{
+	Use:   "list",
+	Short: "List all blocks",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		database, err := openDB()
+		if err != nil {
+			return err
+		}
+		defer database.Close()
+
+		// ListBlocks returns a slice of blocks with counts.
+		blocks, err := database.ListBlocks()
+		if err != nil {
+			return err
+		}
+
+		// Explain why the table is empty when no blocks exist.
+		if len(blocks) == 0 {
+			fmt.Println("No blocks configured.")
+			return nil
+		}
+
+		// Print the header. The %-20s and %-6s formats left-align text in
+		// columns 20 and 6 characters wide to keep the table aligned.
+		fmt.Printf("%-20s %-6s %-6s %s\n", "BLOCK", "SITES", "APPS", "CREATED AT")
+
+		// Print one row per block.
+		for _, b := range blocks {
+			// Use %-20s for the left-aligned name, %-6d for each left-aligned
+			// integer and %s for the creation date.
+			fmt.Printf("%-20s %-6d %-6d %s\n", b.Name, b.SiteCount, b.AppCount, b.CreatedAt)
+		}
+		return nil
+	},
+}
+
+// Subcommand — block info
+
+// blockInfoCmd shows a block's name, creation date, activation status and full
+// lists of blocked sites and apps.
+//
+//	wayne-lock block info social-media
+var blockInfoCmd = &cobra.Command{
+	Use:   "info <name>",
+	Short: "Show block details",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+
+		database, err := openDB()
+		if err != nil {
+			return err
+		}
+		defer database.Close()
+
+		// GetBlock returns a pointer to a complete BlockDetail.
+		block, err := database.GetBlock(name)
+		if err != nil {
+			return err
+		}
+
+		// Show the basic block information.
+		fmt.Printf("Block: %s\n", block.Name)
+		fmt.Printf("Created at: %s\n", block.CreatedAt)
+
+		// Active and Locked determine the status line. A block can be inactive
+		// (absent from active_blocks), active without a lock or active and
+		// locked with a typing challenge.
+		if block.Active {
+			if block.Locked {
+				// Show the challenge length so the user knows how much typing it
+				// takes to unlock the block.
+				fmt.Printf("Status: Active (locked - %d characters)\n", lock.UsableLength(block.LockChars))
+			} else {
+				fmt.Printf("Status: Active\n")
+			}
+		} else {
+			fmt.Printf("Status: Inactive\n")
+		}
+
+		// Separate the list of blocked sites with a blank line for readability.
+		fmt.Println()
+		if len(block.Sites) > 0 {
+			fmt.Println("Blocked sites:")
+			for _, site := range block.Sites {
+				fmt.Printf("  - %s\n", site)
+			}
+		} else {
+			fmt.Println("Blocked sites: none")
+		}
+
+		// Show the list of blocked apps.
+		fmt.Println()
+		if len(block.Apps) > 0 {
+			fmt.Println("Blocked apps:")
+			for _, app := range block.Apps {
+				fmt.Printf("  - %s\n", app)
+			}
+		} else {
+			fmt.Println("Blocked apps: none")
+		}
+		return nil
+	},
+}
+
+// Subcommand — block remove
+
+// blockRemoveCmd removes a block by name. The database layer refuses to remove
+// an active block until the user deactivates it.
+//
+//	wayne-lock block remove social-media
+var blockRemoveCmd = &cobra.Command{
+	Use:   "remove <name>",
+	Short: "Remove a block",
+	Args:  cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		name := args[0]
+
+		database, err := openDB()
+		if err != nil {
+			return err
+		}
+		defer database.Close()
+
+		if err := database.RemoveBlock(name); err != nil {
+			return err
+		}
+
+		fmt.Printf("Removed block '%s'.\n", name)
+		return nil
+	},
+}
+
+// Command registration
+
+// Go calls init automatically when it loads the package. Register the
+// subcommands in Cobra's command tree here. Registration order does not matter
+// because Cobra organizes the tree internally.
+//
+//	wayne-lock (rootCmd)
+//	└── block (blockCmd)
+//	    ├── create      (blockCreateCmd)
+//	    ├── add-site    (blockAddSiteCmd)
+//	    ├── remove-site (blockRemoveSiteCmd)
+//	    ├── add-app     (blockAddAppCmd)
+//	    ├── remove-app  (blockRemoveAppCmd)
+//	    ├── list        (blockListCmd)
+//	    ├── info        (blockInfoCmd)
+//	    └── remove      (blockRemoveCmd)
+func init() {
+	// Register block under the root command.
+	rootCmd.AddCommand(blockCmd)
+
+	// Register all block subcommands.
+	blockCmd.AddCommand(blockCreateCmd)
+	blockCmd.AddCommand(blockAddSiteCmd)
+	blockCmd.AddCommand(blockRemoveSiteCmd)
+	blockCmd.AddCommand(blockAddAppCmd)
+	blockCmd.AddCommand(blockRemoveAppCmd)
+	blockCmd.AddCommand(blockListCmd)
+	blockCmd.AddCommand(blockInfoCmd)
+	blockCmd.AddCommand(blockRemoveCmd)
+}
